@@ -1,7 +1,8 @@
 /**
- * Temporary security mitigation for CVE-2026-64670 / GHSA-crj3-q72p-ggqm:
- * Sanitizes @waline/client's `parseMarkdown` output with DOMPurify so comment
- * edit previews cannot execute stored XSS from raw `orig` payloads.
+ * Mitigation for CVE-2026-64670 / GHSA-crj3-q72p-ggqm.
+ * Waline 3.18.0 fixes UserList rendering but still returns unsanitized
+ * Markdown from parseMarkdown. Patch the three ESM comment entry points
+ * used by Astro/Vite and fail installation if the expected code changes.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -9,41 +10,40 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.resolve(__dirname, "..", "node_modules", "@waline", "client", "dist");
+const files = ["slim.js", "component.js", "waline.js"];
+const importStatement = 'import __wlPurify from "dompurify";\n';
+const options = '{FORBID_TAGS:["form","input","style"],FORBID_ATTR:["autoplay","style"]}';
+const identifier = "[A-Za-z0-9_$]+";
+// Match parseMarkdown's destructuring and arrow expression, not other
+// calls to marked.parse elsewhere in the generated module.
+const parseMarkdown = new RegExp(
+  "(\\(" + identifier + ",\\{emojiMap:" + identifier +
+  ",highlighter:" + identifier + ",texRenderer:" + identifier +
+  "\\}\\)=>)(" + identifier + "\\(" + identifier + "," + identifier +
+  "\\)\\.parse\\(" + identifier + "\\(" + identifier + "," + identifier +
+  "\\)\\))", "g",
+);
 
-const TARGET_FILES = ["slim.js", "component.js", "waline.js"];
-const IMPORT_STMT = 'import __wlPurify from "dompurify";\n';
-const PARSE_RE = /return ([A-Za-z0-9_$]+)\.parse\(([A-Za-z0-9_$]+)\(e,t\)\)/;
-
-if (!fs.existsSync(distDir)) {
-  console.log("[patch-waline] @waline/client not installed yet, skipping.");
-  process.exit(0);
-}
-
-let patchedCount = 0;
-for (const file of TARGET_FILES) {
+for (const file of files) {
   const filePath = path.join(distDir, file);
-  if (!fs.existsSync(filePath)) continue;
-  let content = fs.readFileSync(filePath, "utf8");
-  if (content.includes("__wlPurify.sanitize(")) {
-    patchedCount++;
+  const content = fs.readFileSync(filePath, "utf8");
+  const patched = content.includes(importStatement) &&
+    content.includes("__wlPurify.sanitize(");
+  if (patched) {
+    if ([...content.matchAll(parseMarkdown)].length !== 0) {
+      throw new Error(`[patch-waline] Unpatched preview remains in ${file}`);
+    }
+    console.log(`[patch-waline] Verified existing patch in ${file}`);
     continue;
   }
-  const match = PARSE_RE.exec(content);
-  if (!match) {
-    throw new Error(`[patch-waline] Could not find parseMarkdown return in ${file}`);
+  const matches = [...content.matchAll(parseMarkdown)];
+  if (matches.length !== 1 || content.includes("__wlPurify")) {
+    throw new Error(`[patch-waline] Expected exactly one preview renderer in ${file}; found ${matches.length}`);
   }
-  const [, markedVar, emojiFn] = match;
-  content =
-    IMPORT_STMT +
-    content.replace(
-      PARSE_RE,
-      `return __wlPurify.sanitize(${markedVar}.parse(${emojiFn}(e,t)),{FORBID_TAGS:["form","input","style"],FORBID_ATTR:["autoplay","style"]})`,
-    );
-  fs.writeFileSync(filePath, content, "utf8");
-  patchedCount++;
+  const result = importStatement + content.replace(
+    parseMarkdown,
+    (_, prefix, expression) => `${prefix}__wlPurify.sanitize(${expression},${options})`,
+  );
+  fs.writeFileSync(filePath, result, "utf8");
   console.log(`[patch-waline] Patched ${file} (CVE-2026-64670 mitigation)`);
-}
-
-if (patchedCount === 0) {
-  throw new Error("[patch-waline] No target files patched");
 }
